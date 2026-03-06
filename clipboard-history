@@ -1,0 +1,614 @@
+#!/usr/bin/python3
+"""Clipboard History Manager for GNOME (X11) with GTK3."""
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('AppIndicator3', '0.1')
+
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf, AppIndicator3
+import json
+import os
+import sys
+import hashlib
+import time
+import subprocess
+import signal
+import fcntl
+
+DATA_DIR = os.path.expanduser("~/.local/share/cliphistory")
+IMAGES_DIR = os.path.join(DATA_DIR, "images")
+HISTORY_FILE = os.path.join(DATA_DIR, "history.json")
+PIDFILE = os.path.join(DATA_DIR, "clipboard-history.pid")
+LOCKFILE = os.path.join(DATA_DIR, "clipboard-history.lock")
+MAX_ENTRIES = 50
+SHORTCUT_BINDING = "<Shift><Super>v"
+SHORTCUT_NAME = "Clipboard History"
+SHORTCUT_COMMAND = "bash -c 'kill -USR1 $(cat ~/.local/share/cliphistory/clipboard-history.pid)'"
+
+
+def ensure_dirs():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(IMAGES_DIR, exist_ok=True)
+
+
+def load_history():
+    if os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, "r") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, IOError):
+            return []
+    return []
+
+
+def save_history(history):
+    with open(HISTORY_FILE, "w") as f:
+        json.dump(history, f, ensure_ascii=False, indent=2)
+
+
+def image_hash(pixbuf):
+    data = pixbuf.get_pixels()
+    return hashlib.md5(data).hexdigest()
+
+
+def register_gnome_shortcut():
+    """Register Shift+Super+V as a GNOME custom keybinding."""
+    import dbus
+    schema = "org.gnome.settings-daemon.plugins.media-keys"
+    path_base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+    custom_schema = schema + ".custom-keybinding"
+
+    try:
+        # Get current custom keybindings
+        result = subprocess.run(
+            ["gsettings", "get", schema, "custom-keybindings"],
+            capture_output=True, text=True
+        )
+        current = result.stdout.strip()
+
+        # Find if we already have our keybinding
+        if current == "@as []" or current == "[]":
+            existing = []
+        else:
+            existing = [s.strip().strip("'\"") for s in current.strip("[]").split(",") if s.strip()]
+
+        our_path = None
+        for p in existing:
+            p_clean = p.strip("'\" ")
+            try:
+                result = subprocess.run(
+                    ["gsettings", "get",
+                     f"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{p_clean}",
+                     "name"],
+                    capture_output=True, text=True
+                )
+                name = result.stdout.strip().strip("'\"")
+                if name == SHORTCUT_NAME:
+                    our_path = p_clean
+                    break
+            except Exception:
+                continue
+
+        if our_path is None:
+            # Find next available slot
+            used_nums = set()
+            for p in existing:
+                try:
+                    num = int(p.rstrip("/").split("/")[-1].replace("custom", ""))
+                    used_nums.add(num)
+                except (ValueError, IndexError):
+                    pass
+            slot = 0
+            while slot in used_nums:
+                slot += 1
+            our_path = f"{path_base}/custom{slot}/"
+            existing.append(our_path)
+            # Update the list
+            formatted = "[" + ", ".join(f"'{p}'" for p in existing) + "]"
+            subprocess.run(["gsettings", "set", schema, "custom-keybindings", formatted])
+
+        # Set the keybinding properties
+        schema_path = f"{custom_schema}:{our_path}"
+        subprocess.run(["gsettings", "set", schema_path, "name", SHORTCUT_NAME])
+        subprocess.run(["gsettings", "set", schema_path, "command", SHORTCUT_COMMAND])
+        subprocess.run(["gsettings", "set", schema_path, "binding", SHORTCUT_BINDING])
+        print(f"Atalho {SHORTCUT_BINDING} registrado no GNOME.")
+    except Exception as e:
+        print(f"Aviso: falha ao registrar atalho no GNOME: {e}", file=sys.stderr)
+        print("Registre manualmente em Configuracoes > Teclado > Atalhos personalizados.", file=sys.stderr)
+
+
+class ClipboardManager:
+    def __init__(self):
+        ensure_dirs()
+        self.history = load_history()
+        self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        self.popup = None
+        self.last_text = None
+        self.last_image_hash = None
+        self._ignore_owner_change = False
+
+        # Write PID file
+        with open(PIDFILE, "w") as f:
+            f.write(str(os.getpid()))
+
+        # Initialize last known clipboard content
+        text = self.clipboard.wait_for_text()
+        if text:
+            self.last_text = text
+        else:
+            img = self.clipboard.wait_for_image()
+            if img:
+                self.last_image_hash = image_hash(img)
+
+        self.clipboard.connect("owner-change", self.on_clipboard_change)
+
+        # Handle SIGUSR1 to toggle popup (from GNOME keybinding)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_signal_toggle)
+
+        # Setup tray icon
+        self._setup_indicator()
+
+        # Register GNOME shortcut
+        register_gnome_shortcut()
+
+        print(f"Clipboard History ativo. Pressione Shift+Super+V para abrir.")
+
+    def _setup_indicator(self):
+        self.indicator = AppIndicator3.Indicator.new(
+            "clipboard-history",
+            "edit-paste-symbolic",
+            AppIndicator3.IndicatorCategory.APPLICATION_STATUS
+        )
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.indicator.set_title("Clipboard History")
+
+        menu = Gtk.Menu()
+
+        item_open = Gtk.MenuItem(label="Abrir Historico")
+        item_open.connect("activate", lambda _: self._on_signal_toggle())
+        menu.append(item_open)
+
+        sep = Gtk.SeparatorMenuItem()
+        menu.append(sep)
+
+        item_clear = Gtk.MenuItem(label="Limpar Historico")
+        item_clear.connect("activate", self._on_menu_clear)
+        menu.append(item_clear)
+
+        sep2 = Gtk.SeparatorMenuItem()
+        menu.append(sep2)
+
+        item_quit = Gtk.MenuItem(label="Sair")
+        item_quit.connect("activate", lambda _: Gtk.main_quit())
+        menu.append(item_quit)
+
+        menu.show_all()
+        self.indicator.set_menu(menu)
+
+    def _on_menu_clear(self, widget):
+        removed = [e for e in self.history if not e.get("favorite", False)]
+        self.history = [e for e in self.history if e.get("favorite", False)]
+        for e in removed:
+            if e["type"] == "image":
+                path = os.path.join(IMAGES_DIR, e["content"])
+                if os.path.exists(path):
+                    os.remove(path)
+        save_history(self.history)
+
+    def _on_signal_toggle(self):
+        if self.popup and self.popup.get_visible():
+            self._close_popup()
+        else:
+            self.show_popup()
+        return True
+
+    def on_clipboard_change(self, clipboard, event):
+        if self._ignore_owner_change:
+            return
+        GLib.timeout_add(100, self._check_clipboard)
+
+    def _check_clipboard(self):
+        text = self.clipboard.wait_for_text()
+        if text and text.strip():
+            if text == self.last_text:
+                return False
+            self.last_text = text
+            self.last_image_hash = None
+            self._add_entry({"type": "text", "content": text, "favorite": False, "timestamp": time.time()})
+            return False
+
+        img = self.clipboard.wait_for_image()
+        if img:
+            h = image_hash(img)
+            if h == self.last_image_hash:
+                return False
+            self.last_image_hash = h
+            self.last_text = None
+            filename = f"{h}.png"
+            filepath = os.path.join(IMAGES_DIR, filename)
+            img.savev(filepath, "png", [], [])
+            self._add_entry({"type": "image", "content": filename, "favorite": False, "timestamp": time.time()})
+        return False
+
+    def _add_entry(self, entry):
+        # Remove duplicate (preserve favorite status if already exists)
+        was_favorite = False
+        for e in self.history:
+            if e["type"] == entry["type"] and e["content"] == entry["content"]:
+                was_favorite = e.get("favorite", False)
+                break
+        self.history = [
+            e for e in self.history
+            if not (e["type"] == entry["type"] and e["content"] == entry["content"])
+        ]
+        if was_favorite:
+            entry["favorite"] = True
+
+        self.history.insert(0, entry)
+
+        # Enforce limit: remove oldest non-favorite
+        while len(self.history) > MAX_ENTRIES:
+            for i in range(len(self.history) - 1, -1, -1):
+                if not self.history[i].get("favorite", False):
+                    if self.history[i]["type"] == "image":
+                        path = os.path.join(IMAGES_DIR, self.history[i]["content"])
+                        if os.path.exists(path):
+                            os.remove(path)
+                    self.history.pop(i)
+                    break
+            else:
+                break
+
+        save_history(self.history)
+
+    def show_popup(self):
+        if self.popup:
+            self.popup.destroy()
+
+        self.popup = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.popup.set_decorated(False)
+        self.popup.set_skip_taskbar_hint(True)
+        self.popup.set_skip_pager_hint(True)
+        self.popup.set_keep_above(True)
+        self.popup.set_type_hint(Gdk.WindowTypeHint.POPUP_MENU)
+        self.popup.set_resizable(False)
+        self.popup.set_default_size(420, 500)
+
+        # Position at mouse cursor
+        display = Gdk.Display.get_default()
+        seat = display.get_default_seat()
+        pointer = seat.get_pointer()
+        screen, mx, my = pointer.get_position()
+        monitor = display.get_monitor_at_point(mx, my)
+        geom = monitor.get_geometry()
+
+        popup_w, popup_h = 420, 500
+        x = min(mx, geom.x + geom.width - popup_w)
+        y = min(my, geom.y + geom.height - popup_h)
+        x = max(x, geom.x)
+        y = max(y, geom.y)
+        self.popup.move(x, y)
+
+        # Main container
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.popup.add(vbox)
+
+        # Header
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.set_margin_start(12)
+        header.set_margin_end(12)
+        header.set_margin_top(10)
+        header.set_margin_bottom(6)
+        title = Gtk.Label(label="Clipboard History")
+        title.set_markup("<b>Clipboard History</b>")
+        title.set_halign(Gtk.Align.START)
+        header.pack_start(title, True, True, 0)
+
+        clear_btn = Gtk.Button(label="Limpar")
+        clear_btn.connect("clicked", self.on_clear)
+        header.pack_end(clear_btn, False, False, 0)
+        vbox.pack_start(header, False, False, 0)
+
+        # Search
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text("Buscar...")
+        self.search_entry.set_margin_start(12)
+        self.search_entry.set_margin_end(12)
+        self.search_entry.set_margin_bottom(6)
+        self.search_entry.connect("search-changed", self.on_search_changed)
+        vbox.pack_start(self.search_entry, False, False, 0)
+
+        # Scrollable list
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(400)
+        vbox.pack_start(scroll, True, True, 0)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.set_activate_on_single_click(False)
+        scroll.add(self.listbox)
+
+        self._populate_list()
+
+        self.popup.connect("key-press-event", self.on_key_press)
+        self.popup.connect("button-press-event", self.on_popup_click)
+
+        self.popup.show_all()
+        self.popup.present()
+
+        # Grab pointer+keyboard so clicks outside close the popup
+        GLib.idle_add(self._grab_input)
+
+    def _populate_list(self, filter_text=None):
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+
+        sorted_history = sorted(
+            self.history,
+            key=lambda e: (not e.get("favorite", False), -e.get("timestamp", 0))
+        )
+
+        for entry in sorted_history:
+            if filter_text and entry["type"] == "text":
+                if filter_text.lower() not in entry["content"].lower():
+                    continue
+            if filter_text and entry["type"] == "image":
+                if filter_text.lower() not in "imagem image":
+                    continue
+
+            row = self._create_row(entry)
+            self.listbox.add(row)
+
+        self.listbox.show_all()
+
+    def _create_row(self, entry):
+        row = Gtk.ListBoxRow()
+        row.set_margin_start(6)
+        row.set_margin_end(6)
+        row.set_margin_top(2)
+        row.set_margin_bottom(2)
+
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hbox.set_margin_start(8)
+        hbox.set_margin_end(8)
+        hbox.set_margin_top(6)
+        hbox.set_margin_bottom(6)
+        row.add(hbox)
+
+        # Favorite button
+        fav_btn = Gtk.Button()
+        fav_icon = "\u2605" if entry.get("favorite") else "\u2606"
+        fav_btn.set_label(fav_icon)
+        fav_btn.set_relief(Gtk.ReliefStyle.NONE)
+        fav_btn.set_size_request(30, 30)
+        fav_btn.connect("clicked", self.on_toggle_favorite, entry)
+        hbox.pack_start(fav_btn, False, False, 0)
+
+        # Content area (clickable)
+        event_box = Gtk.EventBox()
+        event_box.connect("button-press-event", self.on_item_click, entry)
+        event_box.set_hexpand(True)
+
+        if entry["type"] == "text":
+            label = Gtk.Label()
+            display_text = entry["content"][:120]
+            if len(entry["content"]) > 120:
+                display_text += "..."
+            display_text = display_text.replace("\n", " \u23CE ")
+            label.set_text(display_text)
+            label.set_halign(Gtk.Align.START)
+            label.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+            label.set_max_width_chars(50)
+            label.set_line_wrap(False)
+            event_box.add(label)
+        elif entry["type"] == "image":
+            filepath = os.path.join(IMAGES_DIR, entry["content"])
+            if os.path.exists(filepath):
+                try:
+                    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(filepath, 80, 50, True)
+                    image = Gtk.Image.new_from_pixbuf(pixbuf)
+                    event_box.add(image)
+                except Exception:
+                    label = Gtk.Label(label="[imagem corrompida]")
+                    event_box.add(label)
+            else:
+                label = Gtk.Label(label="[imagem removida]")
+                event_box.add(label)
+
+        hbox.pack_start(event_box, True, True, 0)
+
+        # Delete button
+        del_btn = Gtk.Button(label="\u2715")
+        del_btn.set_relief(Gtk.ReliefStyle.NONE)
+        del_btn.set_size_request(30, 30)
+        del_btn.connect("clicked", self.on_delete_entry, entry)
+        hbox.pack_end(del_btn, False, False, 0)
+
+        return row
+
+    def on_item_click(self, widget, event, entry):
+        self._ignore_owner_change = True
+        self._ungrab_input()
+        self.popup.hide()
+
+        if entry["type"] == "text":
+            # Use xclip directly — no GTK store delay
+            proc = subprocess.Popen(
+                ["xclip", "-selection", "clipboard"],
+                stdin=subprocess.PIPE
+            )
+            proc.communicate(entry["content"].encode("utf-8"))
+        elif entry["type"] == "image":
+            filepath = os.path.join(IMAGES_DIR, entry["content"])
+            if os.path.exists(filepath):
+                subprocess.Popen(
+                    ["xclip", "-selection", "clipboard", "-t", "image/png", "-i", filepath]
+                ).wait()
+
+        subprocess.Popen(["xdotool", "key", "--clearmodifiers", "ctrl+v"])
+        GLib.timeout_add(80, self._re_enable_monitoring)
+
+    def _re_enable_monitoring(self):
+        self._ignore_owner_change = False
+        return False
+
+    def on_toggle_favorite(self, button, entry):
+        for e in self.history:
+            if e["type"] == entry["type"] and e["content"] == entry["content"]:
+                e["favorite"] = not e.get("favorite", False)
+                entry["favorite"] = e["favorite"]
+                break
+        save_history(self.history)
+        button.set_label("\u2605" if entry.get("favorite") else "\u2606")
+
+    def on_delete_entry(self, button, entry):
+        self.history = [
+            e for e in self.history
+            if not (e["type"] == entry["type"] and e["content"] == entry["content"])
+        ]
+        if entry["type"] == "image":
+            path = os.path.join(IMAGES_DIR, entry["content"])
+            if os.path.exists(path):
+                os.remove(path)
+        save_history(self.history)
+        self._populate_list()
+
+    def on_search_changed(self, entry):
+        text = entry.get_text()
+        self._populate_list(filter_text=text if text else None)
+
+    def on_clear(self, button):
+        removed = [e for e in self.history if not e.get("favorite", False)]
+        self.history = [e for e in self.history if e.get("favorite", False)]
+        for e in removed:
+            if e["type"] == "image":
+                path = os.path.join(IMAGES_DIR, e["content"])
+                if os.path.exists(path):
+                    os.remove(path)
+        save_history(self.history)
+        self._populate_list()
+
+    def _grab_input(self):
+        window = self.popup.get_window()
+        if window is None:
+            return False
+        display = Gdk.Display.get_default()
+        seat = display.get_default_seat()
+        status = seat.grab(
+            window,
+            Gdk.SeatCapabilities.ALL,
+            True,   # owner_events — let child widgets get events
+            None,   # cursor
+            None,   # event
+            None,   # prepare_func
+            None    # prepare_func_data
+        )
+        if status != Gdk.GrabStatus.SUCCESS:
+            # Fallback: just focus, close on focus-out
+            self.popup.connect("focus-out-event", lambda w, e: w.hide())
+        self.search_entry.grab_focus()
+        return False
+
+    def _ungrab_input(self):
+        display = Gdk.Display.get_default()
+        seat = display.get_default_seat()
+        seat.ungrab()
+
+    def _close_popup(self):
+        if self.popup and self.popup.get_visible():
+            self._ungrab_input()
+            self.popup.hide()
+
+    def on_popup_click(self, widget, event):
+        # If click is outside popup content area, close
+        alloc = widget.get_allocation()
+        if (event.x < 0 or event.y < 0 or
+                event.x > alloc.width or event.y > alloc.height):
+            self._close_popup()
+            return True
+        return False
+
+    def on_key_press(self, widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self._close_popup()
+            return True
+        return False
+
+    def run(self):
+        css = b"""
+        window {
+            background-color: #2d2d2d;
+            border-radius: 12px;
+            border: 1px solid #555;
+        }
+        label {
+            color: #e0e0e0;
+            font-size: 13px;
+        }
+        row {
+            border-radius: 6px;
+            transition: 150ms ease;
+        }
+        row:hover {
+            background-color: #3d3d3d;
+            border-radius: 6px;
+        }
+        row:hover label {
+            color: #ffffff;
+        }
+        button {
+            background: transparent;
+            border: none;
+            color: #aaa;
+            font-size: 16px;
+            min-width: 28px;
+            min-height: 28px;
+            padding: 0;
+        }
+        button:hover {
+            color: #fff;
+            background-color: #444;
+            border-radius: 4px;
+        }
+        entry {
+            background-color: #3a3a3a;
+            color: #e0e0e0;
+            border: 1px solid #555;
+            border-radius: 6px;
+            padding: 6px;
+        }
+        scrolledwindow {
+            background-color: transparent;
+        }
+        """
+        style_provider = Gtk.CssProvider()
+        style_provider.load_from_data(css)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            style_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        Gtk.main()
+
+
+def main():
+    ensure_dirs()
+    fp = open(LOCKFILE, "w")
+    try:
+        fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except IOError:
+        print("Clipboard History ja esta em execucao.", file=sys.stderr)
+        sys.exit(1)
+
+    signal.signal(signal.SIGTERM, lambda *_: Gtk.main_quit())
+    signal.signal(signal.SIGINT, lambda *_: Gtk.main_quit())
+
+    manager = ClipboardManager()
+    manager.run()
+
+
+if __name__ == "__main__":
+    main()
